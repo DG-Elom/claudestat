@@ -18,6 +18,7 @@ class SessionEntry:
     cache_creation_tokens: int
     cache_read_tokens: int
     tool_calls: list[str] = field(default_factory=list)
+    tool_inputs: list[dict] = field(default_factory=list)
     text_snippet: str = ""
     cwd: str = ""
 
@@ -47,6 +48,7 @@ def parse_session(path: Path) -> Iterator[SessionEntry]:
 
             content = msg.get("content") or []
             tool_calls = [c.get("name", "") for c in content if c.get("type") == "tool_use"]
+            tool_inputs = [c.get("input") or {} for c in content if c.get("type") == "tool_use"]
             text_snippet = ""
             for c in content:
                 if c.get("type") == "text":
@@ -67,6 +69,7 @@ def parse_session(path: Path) -> Iterator[SessionEntry]:
                 cache_creation_tokens=int(usage.get("cache_creation_input_tokens", 0) or 0),
                 cache_read_tokens=int(usage.get("cache_read_input_tokens", 0) or 0),
                 tool_calls=tool_calls,
+                tool_inputs=tool_inputs,
                 text_snippet=text_snippet,
                 cwd=raw.get("cwd", ""),
             )

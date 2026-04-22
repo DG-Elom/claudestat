@@ -14,6 +14,7 @@ from rich.table import Table
 from rich.text import Text
 
 from claudestat import __version__
+from claudestat.scan import ScanReport, scan_projects
 from claudestat.session import find_active_session, project_dir_for_cwd
 from claudestat.stats import SessionStats, compute_stats
 
@@ -53,10 +54,17 @@ def _context_bar(pct: float, width: int = 20) -> str:
     return "█" * filled + "░" * (width - filled)
 
 
-def _render(stats: SessionStats, top: int) -> Panel:
+def _tier_color(tier: str) -> str:
+    return {"light": "green", "medium": "yellow", "heavy": "red"}.get(tier, "white")
+
+
+def _render_session(stats: SessionStats, top: int) -> Panel:
     ctx_pct = stats.context_pct_of_1m
     bar = _context_bar(ctx_pct)
     ctx_color = "green" if ctx_pct < 40 else "yellow" if ctx_pct < 75 else "red"
+    cost_color = _tier_color(stats.cost_tier)
+    breakdown = stats.cost_breakdown()
+    total = stats.total_cost or 1e-9
 
     header = Table.grid(padding=(0, 2))
     header.add_column(style="dim")
@@ -70,7 +78,20 @@ def _render(stats: SessionStats, top: int) -> Panel:
     )
     header.add_row(
         "Cost",
-        f"{_fmt_cost(stats.total_cost)}  ·  {_fmt_duration(stats.duration)}",
+        Text.from_markup(
+            f"[bold {cost_color}]{_fmt_cost(stats.total_cost)}[/]  ·  {_fmt_duration(stats.duration)}"
+        ),
+    )
+    header.add_row(
+        "Where",
+        Text.from_markup(
+            f"cache-read [cyan]{_fmt_cost(breakdown['cache_read'])}[/] "
+            f"({breakdown['cache_read']/total*100:.0f}%)  ·  "
+            f"cache-write [cyan]{_fmt_cost(breakdown['cache_write'])}[/] "
+            f"({breakdown['cache_write']/total*100:.0f}%)  ·  "
+            f"output [cyan]{_fmt_cost(breakdown['output'])}[/] "
+            f"({breakdown['output']/total*100:.0f}%)"
+        ),
     )
     header.add_row(
         "Tokens",
@@ -79,6 +100,16 @@ def _render(stats: SessionStats, top: int) -> Panel:
         f"cache-read {_fmt_tokens(stats.total_cache_read_tokens)}  ·  "
         f"cache-new {_fmt_tokens(stats.total_cache_creation_tokens)}",
     )
+    if stats.subagent_calls:
+        sub_pct = stats.subagent_cost / total * 100
+        sub_color = "yellow" if sub_pct > 50 else "white"
+        header.add_row(
+            "Subagents",
+            Text.from_markup(
+                f"[{sub_color}]{stats.subagent_calls} call(s)  ·  "
+                f"{_fmt_cost(stats.subagent_cost)} ({sub_pct:.0f}% of session)[/]"
+            ),
+        )
     if stats.model_breakdown:
         models = "  ".join(f"{m}×{n}" for m, n in stats.model_breakdown.items())
         header.add_row("Models", models)
@@ -118,7 +149,49 @@ def _render(stats: SessionStats, top: int) -> Panel:
     return Panel(body, title=title, title_align="left", border_style="cyan")
 
 
+def _render_scan(report: ScanReport, top: int) -> Panel:
+    summary = Table.grid(padding=(0, 2))
+    summary.add_column(style="dim")
+    summary.add_column()
+    summary.add_row("Scope", f"{report.sessions_scanned} session(s) across {report.projects_scanned} project(s)")
+    summary.add_row("Total scanned cost", _fmt_cost(report.total_cost))
+    summary.add_row("Reads total", f"{report.total_reads:,}")
+    waste_pct = report.total_waste / report.total_cost * 100 if report.total_cost else 0
+    summary.add_row(
+        "Estimated waste",
+        Text.from_markup(
+            f"[bold red]{_fmt_cost(report.total_waste)}[/]  ·  "
+            f"{report.redundant_count} redundant read(s)  ·  "
+            f"{waste_pct:.1f}% of scanned cost"
+        ),
+    )
+
+    t = Table(
+        title="Files read across multiple sessions (top offenders)",
+        title_style="bold",
+        show_header=True,
+        header_style="dim",
+    )
+    t.add_column("n×", justify="right")
+    t.add_column("sessions", justify="right")
+    t.add_column("est. waste", justify="right")
+    t.add_column("path")
+
+    for r in report.redundant_reads[:top]:
+        short = r.path.replace(str(Path.home()), "~")
+        if len(short) > 70:
+            short = "…" + short[-67:]
+        t.add_row(str(r.count), str(len(r.sessions)), _fmt_cost(r.estimated_waste), short)
+
+    body = Table.grid()
+    body.add_row(summary)
+    body.add_row("")
+    body.add_row(t)
+    return Panel(body, title=f"claudestat scan v{__version__}", title_align="left", border_style="magenta")
+
+
 def _stats_to_dict(stats: SessionStats) -> dict:
+    breakdown = stats.cost_breakdown()
     return {
         "session_file": str(stats.path) if stats.path else None,
         "tokens": {
@@ -128,6 +201,10 @@ def _stats_to_dict(stats: SessionStats) -> dict:
             "cache_read": stats.total_cache_read_tokens,
         },
         "cost_usd": round(stats.total_cost, 4),
+        "cost_breakdown": {k: round(v, 4) for k, v in breakdown.items()},
+        "cost_tier": stats.cost_tier,
+        "subagent_calls": stats.subagent_calls,
+        "subagent_cost_usd": round(stats.subagent_cost, 4),
         "current_context_tokens": stats.current_context_tokens,
         "context_pct_of_1m": round(stats.context_pct_of_1m, 3),
         "duration_seconds": int(stats.duration.total_seconds()) if stats.duration else None,
@@ -151,14 +228,38 @@ def _stats_to_dict(stats: SessionStats) -> dict:
     }
 
 
-@click.command()
+def _scan_to_dict(report: ScanReport) -> dict:
+    return {
+        "projects_scanned": report.projects_scanned,
+        "sessions_scanned": report.sessions_scanned,
+        "total_reads": report.total_reads,
+        "total_cost_usd": round(report.total_cost, 4),
+        "total_waste_usd": round(report.total_waste, 4),
+        "redundant_count": report.redundant_count,
+        "redundant_reads": [
+            {
+                "path": r.path,
+                "count": r.count,
+                "sessions": len(r.sessions),
+                "estimated_waste_usd": round(r.estimated_waste, 4),
+            }
+            for r in report.redundant_reads
+        ],
+    }
+
+
+@click.group(invoke_without_command=True)
 @click.option("--cwd", type=click.Path(path_type=Path), default=None, help="Override project cwd (default: current)")
 @click.option("--session", "session_id", default=None, help="Explicit session UUID")
 @click.option("--top", default=10, show_default=True, help="Number of recent actions to show")
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON instead of a rendered panel")
 @click.version_option(__version__, prog_name="claudestat")
-def main(cwd: Path | None, session_id: str | None, top: int, as_json: bool) -> None:
+@click.pass_context
+def main(ctx: click.Context, cwd: Path | None, session_id: str | None, top: int, as_json: bool) -> None:
     """Show token/cost proprioception for the current Claude Code session."""
+    if ctx.invoked_subcommand is not None:
+        return
+
     project_dir = project_dir_for_cwd(cwd)
     if session_id:
         session_path: Path | None = project_dir / f"{session_id}.jsonl"
@@ -177,8 +278,21 @@ def main(cwd: Path | None, session_id: str | None, top: int, as_json: bool) -> N
         click.echo(json.dumps(_stats_to_dict(stats), indent=2))
         return
 
-    console = Console()
-    console.print(_render(stats, top=top))
+    Console().print(_render_session(stats, top=top))
+
+
+@main.command()
+@click.option("--projects-dir", type=click.Path(path_type=Path), default=None, help="Override ~/.claude/projects")
+@click.option("--top", default=20, show_default=True, help="Max redundant-read entries to show")
+@click.option("--min-repeats", default=2, show_default=True, help="Only surface files read at least N times")
+@click.option("--json", "as_json", is_flag=True, help="Emit JSON instead of a rendered panel")
+def scan(projects_dir: Path | None, top: int, min_repeats: int, as_json: bool) -> None:
+    """Scan all sessions to surface files read redundantly across sessions."""
+    report = scan_projects(projects_dir=projects_dir, min_repeats=min_repeats)
+    if as_json:
+        click.echo(json.dumps(_scan_to_dict(report), indent=2))
+        return
+    Console().print(_render_scan(report, top=top))
 
 
 if __name__ == "__main__":
