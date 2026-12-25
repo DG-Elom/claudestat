@@ -1,4 +1,4 @@
-"""Cross-session scan: detect files read redundantly across sessions."""
+"""Cross-session scan: find files that are read again and again."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from claudestat.pricing import estimate_cost
-from claudestat.session import parse_session
+from claudestat.pricing import cost_of
+from claudestat.session import parse_session, projects_root, tool_result_tokens
 
 
 @dataclass
@@ -35,67 +35,59 @@ class ScanReport:
         return sum(r.estimated_waste for r in self.redundant_reads)
 
 
-def scan_projects(projects_dir: Path | None = None, min_repeats: int = 2) -> ScanReport:
-    """Walk every project's session files and surface files read more than once."""
-    if projects_dir is None:
-        projects_dir = Path.home() / ".claude" / "projects"
+def _session_of(root: Path, file: Path) -> tuple[str, str]:
+    """(project, session id) of a transcript; a subagent belongs to the session that started it."""
+    parts = file.relative_to(root).parts
+    return parts[0], parts[1].removesuffix(".jsonl") if len(parts) > 1 else file.stem
 
+
+def scan_projects(projects_dir: Path | None = None, min_repeats: int = 2) -> ScanReport:
+    """Walk every transcript, subagents included, and list the files read more than once.
+
+    The waste of a repeated read is the price of putting its result into the context once more. What it costs
+    afterwards, when the conversation is read back from the cache, is not counted: this is a lower bound.
+    """
+    root = projects_dir or projects_root()
     report = ScanReport()
-    if not projects_dir.exists():
+    if not root.is_dir():
         return report
 
-    session_files = [
-        p
-        for p in projects_dir.rglob("*.jsonl")
-        if "subagents" not in p.parts
-    ]
-    report.projects_scanned = len({p.parent for p in session_files})
-    report.sessions_scanned = len(session_files)
+    files = sorted(root.rglob("*.jsonl"), key=lambda p: (p.stat().st_mtime, str(p)))
+    owners = {f: _session_of(root, f) for f in files}
+    report.projects_scanned = len({project for project, _ in owners.values()})
+    report.sessions_scanned = len(set(owners.values()))
 
-    # For each file path, track (count, estimated waste, sessions)
-    read_counts: Counter[str] = Counter()
-    read_waste: dict[str, float] = defaultdict(float)
-    read_sessions: dict[str, set[str]] = defaultdict(set)
-    first_seen: set[str] = set()
+    counts: Counter[str] = Counter()
+    waste: dict[str, float] = defaultdict(float)
+    sessions: dict[str, set[str]] = defaultdict(set)
+    billed: set[str] = set()  # a branched or forked session starts with a copy of the first one
 
-    for sf in session_files:
-        session_id = sf.stem
-        for entry in parse_session(sf):
-            entry_cost = estimate_cost(
-                entry.model,
-                entry.input_tokens,
-                entry.output_tokens,
-                entry.cache_creation_tokens,
-                entry.cache_read_tokens,
-            )
-            report.total_cost += entry_cost
-            n_tools = max(len(entry.tool_calls), 1)
-            per_tool_cost = entry_cost / n_tools
-
-            for tool_name, tool_input in zip(entry.tool_calls, entry.tool_inputs):
-                if tool_name != "Read":
+    for f in files:
+        sizes = tool_result_tokens(f)
+        for entry in parse_session(f):
+            if entry.message_id:
+                if entry.message_id in billed:
                     continue
-                path = tool_input.get("file_path", "") if isinstance(tool_input, dict) else ""
-                if not path:
+                billed.add(entry.message_id)
+            report.total_cost += entry.cost.total
+            one_hour = entry.cache_creation_1h_tokens > 0
+            for tool, args, call_id in zip(entry.tool_calls, entry.tool_inputs, entry.tool_ids):
+                path = args.get("file_path") if tool == "Read" else None
+                if not isinstance(path, str) or not path:
                     continue
                 report.total_reads += 1
-                read_counts[path] += 1
-                read_sessions[path].add(session_id)
-                # Charge the cost of the cache it pulled, only for re-reads
-                if path in first_seen:
-                    read_waste[path] += per_tool_cost
-                else:
-                    first_seen.add(path)
+                if counts[path]:
+                    size = sizes.get(call_id, 0)
+                    waste[path] += cost_of(
+                        entry.model,
+                        cache_creation_tokens=size,
+                        cache_creation_1h_tokens=size if one_hour else 0,
+                    ).total
+                counts[path] += 1
+                sessions[path].add(owners[f][1])
 
-    for path, n in read_counts.most_common():
-        if n < min_repeats:
-            break
-        report.redundant_reads.append(
-            RedundantRead(
-                path=path,
-                count=n,
-                estimated_waste=read_waste[path],
-                sessions=read_sessions[path],
-            )
-        )
+    report.redundant_reads = sorted(
+        (RedundantRead(p, n, waste[p], sessions[p]) for p, n in counts.items() if n >= min_repeats),
+        key=lambda r: (-r.estimated_waste, -r.count, r.path),
+    )
     return report
