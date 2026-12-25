@@ -3,28 +3,37 @@
 from __future__ import annotations
 
 import json
-import sys
+import re
 from datetime import timedelta
 from pathlib import Path
 
 import click
-from rich.console import Console
+from rich import box
+from rich.console import Console, Group
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
 from claudestat import __version__
 from claudestat.scan import ScanReport, scan_projects
-from claudestat.session import find_active_session, project_dir_for_cwd
+from claudestat.session import find_active_session, project_dir_for_cwd, projects_root
 from claudestat.stats import SessionStats, compute_stats
 
 
 def _fmt_tokens(n: int) -> str:
-    if n >= 1_000_000:
+    if n >= 999_950:
         return f"{n / 1_000_000:.2f}M"
     if n >= 1_000:
         return f"{n / 1_000:.1f}k"
     return str(n)
+
+
+def _plural(n: int, noun: str) -> str:
+    return f"{n:,} {noun}{'' if n == 1 else 's'}"
+
+
+def _fmt_window(n: int) -> str:
+    return f"{n // 1_000_000}M" if n % 1_000_000 == 0 else f"{n // 1_000}k"
 
 
 def _fmt_cost(c: float) -> str:
@@ -32,7 +41,7 @@ def _fmt_cost(c: float) -> str:
         return f"${c:,.2f}"
     if c >= 0.01:
         return f"${c:.3f}"
-    return f"${c:.4f}"
+    return f"${c:.4f}" if c else "$0"
 
 
 def _fmt_duration(d: timedelta | None) -> str:
@@ -58,136 +67,156 @@ def _tier_color(tier: str) -> str:
     return {"light": "green", "medium": "yellow", "heavy": "red"}.get(tier, "white")
 
 
+CATEGORIES = (
+    ("cache-read", "cache_read"),
+    ("cache-write", "cache_write"),
+    ("output", "output"),
+    ("input", "input"),
+    ("web search", "web_search"),
+)
+
+
+def _short_path(path: str, width: int = 70) -> str:
+    home = str(Path.home())
+    short = "~" + path[len(home) :] if path == home or path.startswith((home + "/", home + "\\")) else path
+    return short if len(short) <= width else "…" + short[1 - width :]
+
+
 def _render_session(stats: SessionStats, top: int) -> Panel:
-    ctx_pct = stats.context_pct_of_1m
-    bar = _context_bar(ctx_pct)
+    ctx_pct = stats.context_pct
     ctx_color = "green" if ctx_pct < 40 else "yellow" if ctx_pct < 75 else "red"
-    cost_color = _tier_color(stats.cost_tier)
+    total = stats.total_cost
     breakdown = stats.cost_breakdown()
-    total = stats.total_cost or 1e-9
+
+    def share(cost: float) -> str:
+        return f"{cost / total * 100:.0f}%" if total else "0%"
 
     header = Table.grid(padding=(0, 2))
-    header.add_column(style="dim")
+    header.add_column(style="dim", no_wrap=True)
     header.add_column()
     header.add_row(
         "Context",
         Text.from_markup(
-            f"[{ctx_color}]{bar}[/] {_fmt_tokens(stats.current_context_tokens)} "
-            f"/ 1M  ([{ctx_color}]{ctx_pct:.1f}%[/])"
+            f"[{ctx_color}]{_context_bar(ctx_pct)}[/]  {_fmt_tokens(stats.current_context_tokens)} "
+            f"/ {_fmt_window(stats.context_window)}  [{ctx_color}]{ctx_pct:.1f}%[/]"
         ),
     )
     header.add_row(
         "Cost",
         Text.from_markup(
-            f"[bold {cost_color}]{_fmt_cost(stats.total_cost)}[/]  ·  {_fmt_duration(stats.duration)}"
+            f"[bold {_tier_color(stats.cost_tier)}]{_fmt_cost(total)}[/]  ·  {_fmt_duration(stats.duration)}"
         ),
     )
-    header.add_row(
-        "Where",
-        Text.from_markup(
-            f"cache-read [cyan]{_fmt_cost(breakdown['cache_read'])}[/] "
-            f"({breakdown['cache_read']/total*100:.0f}%)  ·  "
-            f"cache-write [cyan]{_fmt_cost(breakdown['cache_write'])}[/] "
-            f"({breakdown['cache_write']/total*100:.0f}%)  ·  "
-            f"output [cyan]{_fmt_cost(breakdown['output'])}[/] "
-            f"({breakdown['output']/total*100:.0f}%)"
-        ),
-    )
+    spent = sorted(((breakdown[k], name) for name, k in CATEGORIES if breakdown[k] >= total / 200 and total), reverse=True)
+    if spent:
+        header.add_row(
+            "Where",
+            Text.from_markup("  ·  ".join(f"{name} [cyan]{_fmt_cost(c)}[/] ({share(c)})" for c, name in spent)),
+        )
     header.add_row(
         "Tokens",
         f"in {_fmt_tokens(stats.total_input_tokens)}  ·  "
         f"out {_fmt_tokens(stats.total_output_tokens)}  ·  "
         f"cache-read {_fmt_tokens(stats.total_cache_read_tokens)}  ·  "
-        f"cache-new {_fmt_tokens(stats.total_cache_creation_tokens)}",
+        f"cache-write {_fmt_tokens(stats.total_cache_creation_tokens)}",
     )
-    if stats.subagent_calls:
-        sub_pct = stats.subagent_cost / total * 100
-        sub_color = "yellow" if sub_pct > 50 else "white"
+    if stats.subagent_calls or stats.subagent_cost:
+        sub_color = "yellow" if stats.subagent_cost > total / 2 else "default"
+        n = stats.subagent_count or stats.subagent_calls
         header.add_row(
             "Subagents",
             Text.from_markup(
-                f"[{sub_color}]{stats.subagent_calls} call(s)  ·  "
-                f"{_fmt_cost(stats.subagent_cost)} ({sub_pct:.0f}% of session)[/]"
+                f"[{sub_color}]{_plural(n, 'agent')}  ·  "
+                f"{_fmt_cost(stats.subagent_cost)} ({share(stats.subagent_cost)} of the session)[/]"
             ),
         )
     if stats.model_breakdown:
-        models = "  ".join(f"{m}×{n}" for m, n in stats.model_breakdown.items())
-        header.add_row("Models", models)
+        models = sorted(stats.model_breakdown.items(), key=lambda kv: -kv[1])
+        header.add_row("Models", Text("  ·  ".join(f"{m} ×{n}" for m, n in models)))
+    if stats.guessed_models:
+        names = ", ".join(stats.guessed_models)
+        header.add_row("Note", Text(f"no list price for {names}: priced like the latest of its family", style="yellow"))
 
     actions_table = Table(
         title="Recent actions (most recent first)",
         title_style="bold",
-        show_header=True,
+        title_justify="left",
         header_style="dim",
-        show_lines=False,
+        box=box.SIMPLE_HEAD,
         pad_edge=False,
     )
     actions_table.add_column("time", style="dim", no_wrap=True)
-    actions_table.add_column("action")
-    actions_table.add_column("cost", justify="right")
-    actions_table.add_column("out", justify="right")
-    actions_table.add_column("ctx-read", justify="right")
-
+    actions_table.add_column("action", overflow="ellipsis", no_wrap=True, min_width=24)
+    actions_table.add_column("cost", justify="right", no_wrap=True)
+    actions_table.add_column("out", justify="right", no_wrap=True)
+    actions_table.add_column("ctx-read", justify="right", no_wrap=True)
     for a in stats.actions[:top]:
-        ts = a.timestamp.strftime("%H:%M:%S") if a.timestamp.year > 1 else "—"
         actions_table.add_row(
-            ts,
-            a.label,
+            a.timestamp.astimezone().strftime("%H:%M:%S") if a.timestamp else "—",
+            Text(a.label),
             _fmt_cost(a.cost),
             _fmt_tokens(a.output_tokens),
             _fmt_tokens(a.cache_read_tokens),
         )
 
-    body = Table.grid()
-    body.add_row(header)
-    body.add_row("")
-    body.add_row(actions_table)
-
-    title = f"claudestat v{__version__}"
+    parts: list = [header]
+    if top and stats.actions:
+        parts += ["", actions_table]
+    title = Text(f"claudestat v{__version__}")
     if stats.path:
-        title += f" — {stats.path.stem[:8]}… @ {Path.cwd()}"
-    return Panel(body, title=title, title_align="left", border_style="cyan")
+        title.append(f" — {stats.path.stem[:8]}")
+    if stats.cwd:
+        title.append(f" @ {_short_path(stats.cwd, 48)}")
+    return Panel(
+        Group(*parts),
+        title=title,
+        title_align="left",
+        subtitle="[dim]estimate at API list prices[/]",
+        subtitle_align="right",
+        border_style="cyan",
+        padding=(1, 2, 0, 2),
+    )
 
 
 def _render_scan(report: ScanReport, top: int) -> Panel:
     summary = Table.grid(padding=(0, 2))
-    summary.add_column(style="dim")
+    summary.add_column(style="dim", no_wrap=True)
     summary.add_column()
-    summary.add_row("Scope", f"{report.sessions_scanned} session(s) across {report.projects_scanned} project(s)")
-    summary.add_row("Total scanned cost", _fmt_cost(report.total_cost))
-    summary.add_row("Reads total", f"{report.total_reads:,}")
+    summary.add_row("Scope", f"{_plural(report.sessions_scanned, 'session')} in {_plural(report.projects_scanned, 'project')}")
+    summary.add_row("Cost", f"{_fmt_cost(report.total_cost)}, subagents included")
+    summary.add_row("File reads", f"{report.total_reads:,}, of which {report.redundant_count:,} repeated")
     waste_pct = report.total_waste / report.total_cost * 100 if report.total_cost else 0
     summary.add_row(
-        "Estimated waste",
-        Text.from_markup(
-            f"[bold red]{_fmt_cost(report.total_waste)}[/]  ·  "
-            f"{report.redundant_count} redundant read(s)  ·  "
-            f"{waste_pct:.1f}% of scanned cost"
-        ),
+        "Repeated reads",
+        Text.from_markup(f"at least [bold red]{_fmt_cost(report.total_waste)}[/]  ·  {waste_pct:.1f}% of the cost"),
     )
 
-    t = Table(
-        title="Files read across multiple sessions (top offenders)",
-        title_style="bold",
-        show_header=True,
-        header_style="dim",
+    parts: list = [summary]
+    if report.redundant_reads and top:
+        t = Table(
+            title="Files read more than once (most expensive first)",
+            title_style="bold",
+            title_justify="left",
+            header_style="dim",
+            box=box.SIMPLE_HEAD,
+            pad_edge=False,
+        )
+        t.add_column("reads", justify="right", no_wrap=True)
+        t.add_column("sessions", justify="right", no_wrap=True)
+        t.add_column("est. waste", justify="right", no_wrap=True)
+        t.add_column("path", overflow="fold")
+        for r in report.redundant_reads[:top]:
+            t.add_row(str(r.count), str(len(r.sessions)), _fmt_cost(r.estimated_waste), Text(_short_path(r.path)))
+        parts += ["", t]
+    return Panel(
+        Group(*parts),
+        title=f"claudestat scan v{__version__}",
+        title_align="left",
+        subtitle="[dim]estimate at API list prices[/]",
+        subtitle_align="right",
+        border_style="magenta",
+        padding=(1, 2, 0, 2),
     )
-    t.add_column("n×", justify="right")
-    t.add_column("sessions", justify="right")
-    t.add_column("est. waste", justify="right")
-    t.add_column("path")
-
-    for r in report.redundant_reads[:top]:
-        short = r.path.replace(str(Path.home()), "~")
-        if len(short) > 70:
-            short = "…" + short[-67:]
-        t.add_row(str(r.count), str(len(r.sessions)), _fmt_cost(r.estimated_waste), short)
-
-    body = Table.grid()
-    body.add_row(summary)
-    body.add_row("")
-    body.add_row(t)
-    return Panel(body, title=f"claudestat scan v{__version__}", title_align="left", border_style="magenta")
 
 
 def _stats_to_dict(stats: SessionStats) -> dict:
@@ -203,15 +232,18 @@ def _stats_to_dict(stats: SessionStats) -> dict:
         "cost_usd": round(stats.total_cost, 4),
         "cost_breakdown": {k: round(v, 4) for k, v in breakdown.items()},
         "cost_tier": stats.cost_tier,
+        "guessed_models": stats.guessed_models,
         "subagent_calls": stats.subagent_calls,
+        "subagents": stats.subagent_count,
         "subagent_cost_usd": round(stats.subagent_cost, 4),
         "current_context_tokens": stats.current_context_tokens,
-        "context_pct_of_1m": round(stats.context_pct_of_1m, 3),
+        "context_window": stats.context_window,
+        "context_pct": round(stats.context_pct, 3),
         "duration_seconds": int(stats.duration.total_seconds()) if stats.duration else None,
         "models": stats.model_breakdown,
         "actions": [
             {
-                "timestamp": a.timestamp.isoformat(),
+                "timestamp": a.timestamp.isoformat() if a.timestamp else None,
                 "label": a.label,
                 "tool_calls": a.tool_calls,
                 "tokens": {
@@ -248,29 +280,39 @@ def _scan_to_dict(report: ScanReport) -> dict:
     }
 
 
+def _find_session(project_dir: Path, session_id: str) -> Path:
+    """Resolve a full or shortened session id: this project first, then every other one."""
+    if not re.fullmatch(r"[\w-]+", session_id):
+        raise click.ClickException(f"Not a session id: {session_id}")
+    for folder, pattern in ((project_dir, f"{session_id}*.jsonl"), (projects_root(), f"*/{session_id}*.jsonl")):
+        found = sorted(folder.glob(pattern)) if folder.is_dir() else []
+        exact = [p for p in found if p.stem == session_id]
+        if len(exact or found) == 1:
+            return (exact or found)[0]
+        if found:
+            raise click.ClickException(f"{len(found)} sessions start with {session_id}: give more characters")
+    raise click.ClickException(f"No session {session_id} in {projects_root()}")
+
+
 @click.group(invoke_without_command=True)
 @click.option("--cwd", type=click.Path(path_type=Path), default=None, help="Override project cwd (default: current)")
-@click.option("--session", "session_id", default=None, help="Explicit session UUID")
-@click.option("--top", default=10, show_default=True, help="Number of recent actions to show")
+@click.option("--session", "session_id", default=None, help="Session UUID or its first characters, in any project")
+@click.option("--top", type=click.IntRange(min=0), default=10, show_default=True, help="Number of recent actions to show")
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON instead of a rendered panel")
 @click.version_option(__version__, prog_name="claudestat")
 @click.pass_context
 def main(ctx: click.Context, cwd: Path | None, session_id: str | None, top: int, as_json: bool) -> None:
-    """Show token/cost proprioception for the current Claude Code session."""
+    """Show context, tokens and cost of the current Claude Code session."""
     if ctx.invoked_subcommand is not None:
         return
 
     project_dir = project_dir_for_cwd(cwd)
     if session_id:
-        session_path: Path | None = project_dir / f"{session_id}.jsonl"
-        if not session_path.exists():
-            click.echo(f"No session file at {session_path}", err=True)
-            sys.exit(1)
+        session_path = _find_session(project_dir, session_id)
     else:
         session_path = find_active_session(project_dir)
         if session_path is None:
-            click.echo(f"No session files found in {project_dir}", err=True)
-            sys.exit(1)
+            raise click.ClickException(f"No session files found in {project_dir}")
 
     stats = compute_stats(session_path)
 
@@ -283,11 +325,11 @@ def main(ctx: click.Context, cwd: Path | None, session_id: str | None, top: int,
 
 @main.command()
 @click.option("--projects-dir", type=click.Path(path_type=Path), default=None, help="Override ~/.claude/projects")
-@click.option("--top", default=20, show_default=True, help="Max redundant-read entries to show")
-@click.option("--min-repeats", default=2, show_default=True, help="Only surface files read at least N times")
+@click.option("--top", type=click.IntRange(min=0), default=20, show_default=True, help="Max entries to show")
+@click.option("--min-repeats", type=click.IntRange(min=2), default=2, show_default=True, help="Only surface files read at least N times")
 @click.option("--json", "as_json", is_flag=True, help="Emit JSON instead of a rendered panel")
 def scan(projects_dir: Path | None, top: int, min_repeats: int, as_json: bool) -> None:
-    """Scan all sessions to surface files read redundantly across sessions."""
+    """Scan every session and list the files that are read again and again."""
     report = scan_projects(projects_dir=projects_dir, min_repeats=min_repeats)
     if as_json:
         click.echo(json.dumps(_scan_to_dict(report), indent=2))

@@ -6,15 +6,16 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from claudestat.pricing import estimate_cost, price_for
-from claudestat.session import SessionEntry, parse_session
+from claudestat.pricing import Cost, context_window, is_known
+from claudestat.session import SessionEntry, parse_session, subagent_files
 
-SUBAGENT_TOOLS = {"Task", "Agent", "TaskCreate"}
+# Tools that start a subagent. TaskCreate is not one of them: it adds a line to the to-do list.
+SUBAGENT_TOOLS = {"Task", "Agent"}
 
 
 @dataclass
 class ActionStat:
-    timestamp: datetime
+    timestamp: datetime | None
     tool_calls: list[str]
     text_snippet: str
     input_tokens: int
@@ -27,27 +28,37 @@ class ActionStat:
     @property
     def label(self) -> str:
         if self.tool_calls:
-            return " + ".join(self.tool_calls)
+            names = [t.removeprefix("mcp__").replace("__", ":") if t.startswith("mcp__") else t for t in self.tool_calls]
+            counts = {t: names.count(t) for t in names}
+            return " + ".join(t if n == 1 else f"{t} ×{n}" for t, n in counts.items())
         if self.text_snippet:
             return f"text: {self.text_snippet[:60]}"
-        return "thinking/other"
+        return "thinking"
 
 
 @dataclass
 class SessionStats:
     path: Path | None = None
+    cwd: str = ""
     total_input_tokens: int = 0
     total_output_tokens: int = 0
     total_cache_creation_tokens: int = 0
     total_cache_read_tokens: int = 0
-    total_cost: float = 0.0
+    cost: Cost = field(default_factory=Cost)
     current_context_tokens: int = 0
+    current_model: str = ""
     session_start: datetime | None = None
     session_end: datetime | None = None
     actions: list[ActionStat] = field(default_factory=list)
     model_breakdown: dict[str, int] = field(default_factory=dict)
     subagent_calls: int = 0
+    subagent_count: int = 0
     subagent_cost: float = 0.0
+
+    @property
+    def total_cost(self) -> float:
+        """Main conversation and subagents."""
+        return self.cost.total
 
     @property
     def duration(self) -> timedelta | None:
@@ -56,19 +67,21 @@ class SessionStats:
         return None
 
     @property
-    def context_pct_of_1m(self) -> float:
-        return self.current_context_tokens / 1_000_000 * 100
+    def context_window(self) -> int:
+        return context_window(self.current_model, self.current_context_tokens)
+
+    @property
+    def context_pct(self) -> float:
+        return self.current_context_tokens / self.context_window * 100
+
+    @property
+    def guessed_models(self) -> list[str]:
+        """Models that are missing from the price table and were priced like the latest of their family."""
+        return [m for m in self.model_breakdown if not is_known(m)]
 
     def cost_breakdown(self) -> dict[str, float]:
-        """Dollar share by pricing category, using the dominant model's rates."""
-        model = next(iter(self.model_breakdown), "claude-opus-4-7")
-        r = price_for(model)
-        return {
-            "input": self.total_input_tokens / 1_000_000 * r.input_per_mtok,
-            "output": self.total_output_tokens / 1_000_000 * r.output_per_mtok,
-            "cache_write": self.total_cache_creation_tokens / 1_000_000 * r.cache_write_per_mtok,
-            "cache_read": self.total_cache_read_tokens / 1_000_000 * r.cache_read_per_mtok,
-        }
+        """Dollars by pricing category, each request at the rates of its own model."""
+        return self.cost.as_dict()
 
     @property
     def cost_tier(self) -> str:
@@ -81,13 +94,6 @@ class SessionStats:
 
 
 def _entry_to_action(entry: SessionEntry) -> ActionStat:
-    cost = estimate_cost(
-        entry.model,
-        entry.input_tokens,
-        entry.output_tokens,
-        entry.cache_creation_tokens,
-        entry.cache_read_tokens,
-    )
     return ActionStat(
         timestamp=entry.timestamp,
         tool_calls=list(entry.tool_calls),
@@ -96,40 +102,43 @@ def _entry_to_action(entry: SessionEntry) -> ActionStat:
         output_tokens=entry.output_tokens,
         cache_creation_tokens=entry.cache_creation_tokens,
         cache_read_tokens=entry.cache_read_tokens,
-        cost=cost,
+        cost=entry.cost.total,
         model=entry.model,
     )
 
 
+def _count(stats: SessionStats, entry: SessionEntry) -> None:
+    stats.total_input_tokens += entry.input_tokens
+    stats.total_output_tokens += entry.output_tokens
+    stats.total_cache_creation_tokens += entry.cache_creation_tokens
+    stats.total_cache_read_tokens += entry.cache_read_tokens
+    stats.cost += entry.cost
+    stats.model_breakdown[entry.model] = stats.model_breakdown.get(entry.model, 0) + 1
+
+
 def compute_stats(path: Path) -> SessionStats:
+    """Statistics of a session. Totals include its subagents, actions and context only the main conversation."""
     stats = SessionStats(path=path)
-    if not path.exists():
-        return stats
-
-    last_entry: SessionEntry | None = None
     for entry in parse_session(path):
-        action = _entry_to_action(entry)
-        stats.actions.append(action)
-        stats.total_input_tokens += entry.input_tokens
-        stats.total_output_tokens += entry.output_tokens
-        stats.total_cache_creation_tokens += entry.cache_creation_tokens
-        stats.total_cache_read_tokens += entry.cache_read_tokens
-        stats.total_cost += action.cost
-        stats.model_breakdown[entry.model] = (
-            stats.model_breakdown.get(entry.model, 0) + 1
-        )
-        sub_in_turn = sum(1 for t in entry.tool_calls if t in SUBAGENT_TOOLS)
-        if sub_in_turn:
-            stats.subagent_calls += sub_in_turn
-            n_tools = max(len(entry.tool_calls), 1)
-            stats.subagent_cost += action.cost * sub_in_turn / n_tools
-        if stats.session_start is None:
-            stats.session_start = entry.timestamp
-        stats.session_end = entry.timestamp
-        last_entry = entry
+        _count(stats, entry)
+        # Older versions of Claude Code wrote the subagents' turns into the session file itself.
+        if entry.sidechain:
+            stats.subagent_cost += entry.cost.total
+            continue
+        stats.actions.append(_entry_to_action(entry))
+        stats.subagent_calls += sum(t in SUBAGENT_TOOLS for t in entry.tool_calls)
+        if entry.timestamp:
+            stats.session_start = stats.session_start or entry.timestamp
+            stats.session_end = entry.timestamp
+        stats.current_context_tokens = entry.total_context_at_call
+        stats.current_model = entry.model
+        stats.cwd = entry.cwd or stats.cwd
 
-    if last_entry:
-        stats.current_context_tokens = last_entry.total_context_at_call
+    for sub in subagent_files(path):
+        stats.subagent_count += 1
+        for entry in parse_session(sub):
+            _count(stats, entry)
+            stats.subagent_cost += entry.cost.total
 
     stats.actions.reverse()  # most recent first
     return stats
