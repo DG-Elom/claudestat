@@ -104,20 +104,20 @@ def _render_session(stats: SessionStats, top: int) -> Panel:
     header.add_row(
         "Cost",
         Text.from_markup(
-            f"[bold {_tier_color(stats.cost_tier)}]{_fmt_cost(total)}[/]  ·  {_fmt_duration(stats.duration)}"
+            f"[bold {_tier_color(stats.cost_tier)}]{_fmt_cost(total)}[/] · {_fmt_duration(stats.duration)}"
         ),
     )
     spent = sorted(((breakdown[k], name) for name, k in CATEGORIES if breakdown[k] >= total / 200 and total), reverse=True)
     if spent:
         header.add_row(
             "Where",
-            Text.from_markup("  ·  ".join(f"{name} [cyan]{_fmt_cost(c)}[/] ({share(c)})" for c, name in spent)),
+            Text.from_markup(" · ".join(f"{name} [cyan]{_fmt_cost(c)}[/] {share(c)}" for c, name in spent)),
         )
     header.add_row(
         "Tokens",
-        f"in {_fmt_tokens(stats.total_input_tokens)}  ·  "
-        f"out {_fmt_tokens(stats.total_output_tokens)}  ·  "
-        f"cache-read {_fmt_tokens(stats.total_cache_read_tokens)}  ·  "
+        f"in {_fmt_tokens(stats.total_input_tokens)} · "
+        f"out {_fmt_tokens(stats.total_output_tokens)} · "
+        f"cache-read {_fmt_tokens(stats.total_cache_read_tokens)} · "
         f"cache-write {_fmt_tokens(stats.total_cache_creation_tokens)}",
     )
     if stats.subagent_calls or stats.subagent_cost:
@@ -126,13 +126,13 @@ def _render_session(stats: SessionStats, top: int) -> Panel:
         header.add_row(
             "Subagents",
             Text.from_markup(
-                f"[{sub_color}]{_plural(n, 'agent')}  ·  "
+                f"[{sub_color}]{_plural(n, 'agent')} · "
                 f"{_fmt_cost(stats.subagent_cost)} ({share(stats.subagent_cost)} of the session)[/]"
             ),
         )
     if stats.model_breakdown:
         models = sorted(stats.model_breakdown.items(), key=lambda kv: -kv[1])
-        header.add_row("Models", Text("  ·  ".join(f"{m} ×{n}" for m, n in models)))
+        header.add_row("Models", Text(" · ".join(f"{m} ×{n}" for m, n in models)))
     if stats.guessed_models:
         names = ", ".join(stats.guessed_models)
         header.add_row("Note", Text(f"no list price for {names}: priced like the latest of its family", style="yellow"))
@@ -171,7 +171,7 @@ def _render_session(stats: SessionStats, top: int) -> Panel:
         Group(*parts),
         title=title,
         title_align="left",
-        subtitle="[dim]estimate at API list prices[/]",
+        subtitle="[default]estimate at API list prices[/]",
         subtitle_align="right",
         border_style="cyan",
         padding=(1, 2, 0, 2),
@@ -188,7 +188,7 @@ def _render_scan(report: ScanReport, top: int) -> Panel:
     waste_pct = report.total_waste / report.total_cost * 100 if report.total_cost else 0
     summary.add_row(
         "Repeated reads",
-        Text.from_markup(f"at least [bold red]{_fmt_cost(report.total_waste)}[/]  ·  {waste_pct:.1f}% of the cost"),
+        Text.from_markup(f"at least [bold red]{_fmt_cost(report.total_waste)}[/] · {waste_pct:.1f}% of the cost"),
     )
 
     parts: list = [summary]
@@ -212,7 +212,7 @@ def _render_scan(report: ScanReport, top: int) -> Panel:
         Group(*parts),
         title=f"claudestat scan v{__version__}",
         title_align="left",
-        subtitle="[dim]estimate at API list prices[/]",
+        subtitle="[default]estimate at API list prices[/]",
         subtitle_align="right",
         border_style="magenta",
         padding=(1, 2, 0, 2),
